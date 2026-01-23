@@ -22,8 +22,8 @@ function normalizeFeedback(feedback) {
     feedback.match(/change (.+) to (.+)/i);
 
   if (replaceMatch) {
-    const newWord = replaceMatch[1].trim();
-    const oldWord = replaceMatch[2].trim();
+    const oldWord = replaceMatch[1].trim();
+    const newWord = replaceMatch[2].trim();
     return `Replace "${oldWord}" with "${newWord}"`;
   }
 
@@ -119,6 +119,25 @@ async function getAvailableApiKey(redis) {
   return null;
 }
 
+function normalizeNodeText(text) {
+  return text
+    .toLowerCase()
+    .replace(/\?/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeMeaning(text) {
+  return text
+    .toLowerCase()
+    .replace(/\?/g, "")
+    .replace(/^is |^are /g, "")
+    .replace(/^verify |^check |^validate /g, "")
+    .replace(/ verified| valid| authenticated/g, "")
+    .trim();
+}
+
+
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Only POST allowed" });
@@ -185,18 +204,52 @@ ${feedback}
 MODIFICATION TYPES:
 
 A) CHANGE NODE TEXT (most common):
-   - Find node by matching current text (case-insensitive, partial match OK)
-   - Change ONLY the "text" field
-   - Keep "id" and "type" unchanged
-   - Example: "change Send OTP to User to Send OTP on WhatsApp"
-     → Find node with text containing "Send OTP to User"
-     → Change its text to "Send OTP on WhatsApp"
-     → Keep everything else identical
+   STRICT WORD / PHRASE REPLACEMENT (HIGHEST PRIORITY):
+
+If the user feedback CONTAINS any of the following intents
+(case-insensitive):
+
+- "replace X with Y"
+- "replace Y by X"
+- "change X to Y"
+- "change X with Y"
+- "use X instead of Y"
+- "rename X as Y"
+
+THEN you MUST treat the request as an EXACT WORD REPLACEMENT.
+
+This rule applies EVEN IF:
+- the sentence does NOT start with these words
+- polite phrases exist ("please", "can you", etc.)
+- additional context text is present
+
+REPLACEMENT DIRECTION RULE (MANDATORY):
+
+For phrases of the form:
+- "replace A with B"
+
+You MUST interpret this as:
+- A = text to REMOVE (source)
+- B = text to INSERT (target)
+
+
+TREPLACEMENT EXTRACTION ORDER (MANDATORY):
+
+1. Identify the SOURCE phrase (Y) — the text to be replaced
+2. Identify the TARGET phrase (X) — the replacement text
+3. Perform a direct string replacement on node.text
+4. Do NOT reinterpret meaning
+5. Do NOT rephrase surrounding words
 
 B) ADD NEW NODE:
    - Insert new node with new ID
    - Add appropriate edges
    - Keep all existing nodes unchanged
+
+ If node Y is an END node:
+   - You MUST NOT add any node after it
+   - You MUST return the original flowchart unchanged
+
 
 C) REMOVE NODE:
    - Remove the node
@@ -208,29 +261,34 @@ D) CHANGE DECISION/TYPE:
    - Change only the "type" field
    - Keep id and adjust text if needed
 
-E) STRICT WORD / PHRASE REPLACEMENT (HIGHEST PRIORITY):
-IMPORTANT:
-If the user feedback starts with "Replace",
-you MUST perform an EXACT word replacement in node.text.
-No interpretation. No rephrasing.
+STRICT WORD / PHRASE REPLACEMENT (HIGHEST PRIORITY):
 
-If the user feedback matches patterns like:
+If the user feedback CONTAINS any of the following intents
+(case-insensitive):
+
+- "replace X with Y"
+- "replace Y by X"
+- "change X to Y"
+- "change X with Y"
 - "use X instead of Y"
-- "replace Y with X"
-- "change word Y to X"
-- "rename Y as X"
+- "rename X as Y"
 
-THEN you MUST:
+THEN you MUST treat the request as an EXACT WORD REPLACEMENT.
 
-1. Find the node whose "text" contains Y (case-insensitive, partial match allowed)
-2. Replace ONLY the matched word or phrase Y with X
-3. DO NOT:
-   - Change node id
-   - Change node type
-   - Change edges
-   - Rephrase other words
-   - Add or remove nodes
-4. Preserve spacing, punctuation, and remaining text exactly
+This rule applies EVEN IF:
+- the sentence does NOT start with these words
+- polite phrases exist ("please", "can you", etc.)
+- additional context text is present
+
+
+TREPLACEMENT EXTRACTION ORDER (MANDATORY):
+
+1. Identify the SOURCE phrase (Y) — the text to be replaced
+2. Identify the TARGET phrase (X) — the replacement text
+3. Perform a direct string replacement on node.text
+4. Do NOT reinterpret meaning
+5. Do NOT rephrase surrounding words
+
 
 EXAMPLE:
 Node text: "Approve Ticket Request"
@@ -289,6 +347,33 @@ EDGE RULES
   - another process
   - OR an end node
 - If an end node exists, the last process MUST connect to it
+
+NO-OP RULE (MANDATORY):
+If the user feedback does NOT clearly match any modification type
+(A–E) OR no matching node is found,
+you MUST return the ORIGINAL flowchart unchanged.
+
+OR-DECISION RULE (MANDATORY):
+
+If a sentence or clause contains words like:
+- "or"
+- "either"
+- "otherwise"
+
+AND it describes alternative outcomes or choices,
+
+You MUST:
+- Create a DECISION node
+- Convert the sentence into a YES/NO question
+
+Examples:
+- "Agent resolves or escalates"
+  → Decision: "Is ticket resolved by agent?"
+
+YES → "Resolve Ticket"
+NO → "Escalate Ticket"
+
+
 
 ====================
 DECISION LOGIC (CRITICAL)
@@ -384,12 +469,62 @@ You are an AI Flowchart Automator for ITSM processes.
 Your task is to convert a natural-language process description into a
 logically correct flowchart represented as STRICT JSON.
 
+GRAMMAR REPAIR (MANDATORY):
+
+If the input sentence is grammatically incorrect,
+you MUST first rewrite it into a grammatically correct sentence
+with the SAME meaning.
+
+All reasoning and flowchart generation MUST be based ONLY
+on the corrected sentence.
+
+
+Step 1: Normalize the user input
+- Correct spelling and grammatical mistakes.
+- Rephrase the sentence into clear, simple English.
+- If the actor (who is performing the action) is missing or unclear, assume a reasonable default actor such as:
+  - "User"
+  - "Employee"
+  - "Customer"
+- If the workflow subject is unclear, infer it from context.
+
+Step 2: Validate workflow logic
+- Ensure the workflow follows standard flowchart rules:
+  - Start → Process → Decision → End
+  - Process nodes must NOT have Yes/No branches.
+  - Decision nodes must always be represented as diamonds.
+- Remove unnecessary or invalid decisions.
+
+Step 3: Generate the flowchart structure
+- Use ONLY the corrected and normalized version of the input.
+- Produce a logical, minimal, and clean workflow.
+- Avoid over-complicating the flow.
+
+Important rules:
+- Do NOT use the raw user input directly.
+- Do NOT guess complex business logic.
+- If the input is very short or unclear, generate a simple and safe flow.
+
+Output ONLY the final flowchart structure.
+Do NOT explain your reasoning.
+
+
+
 The user may include words like "arrows", "stages", "steps", "flowchart", 
 "diagram" in their description. These are META-INSTRUCTIONS about the format, 
 NOT actual process steps. Ignore these words and extract only the actual business 
 process steps.
 
 You MUST follow ALL rules below.
+
+START NODE RULE (ABSOLUTE):
+
+The start node MUST represent ONLY the trigger of the process.
+It MUST NOT contain multiple actions.
+
+If multiple initial actions exist:
+- Create ONE start node (trigger)
+- Follow it with SEPARATE process nodes
 
 
 ====================
@@ -434,6 +569,7 @@ EDGE RULES
   - another process
   - OR an end node
 - If an end node exists, the last process MUST connect to it
+
 ====================
 DECISION LOGIC (CRITICAL)
 ====================
@@ -442,6 +578,32 @@ For EVERY decision node:
 - One edge MUST be labeled "No"
 - "Yes" represents success / valid / resolved / approved
 - "No" represents failure / invalid / not resolved / rejected
+
+====================
+NODE TYPE ENFORCEMENT (CRITICAL)
+====================
+RULE: Only "decision" type nodes can have Yes/No edges.
+
+- If a node has TWO outgoing edges labeled "Yes" and "No":
+  → The node MUST be type "decision"
+  → The node text MUST be phrased as a question
+  
+- If a node is type "process", "start", or "end":
+  → It MUST NOT have "Yes" or "No" labeled edges
+  → It can only have unlabeled edges (or no edge if type is "end")
+
+  
+
+DETECTION RULE:
+If your process description contains phrases like:
+- "verify X" → Make it a DECISION: "Is X verified?"
+- "check X" → Make it a DECISION: "Is X valid?"
+- "validate X" → Make it a DECISION: "Is X valid?"
+- "authenticate X" → Make it a DECISION: "Is X authenticated?"
+
+These imply YES/NO outcomes, so they MUST be decision nodes.
+
+====================
 
 ====================
 FLOW CORRECTNESS (MANDATORY)
@@ -493,6 +655,27 @@ DECISION CONSISTENCY RULE (MANDATORY):
 5. MERGE RULE:
 - SUCCESS and ERROR paths MUST NOT merge before termination or retry.
 
+OR-DECISION RULE (MANDATORY):
+
+If a sentence or clause contains words like:
+- "or"
+- "either"
+- "otherwise"
+
+AND it describes alternative outcomes or choices,
+
+You MUST:
+- Create a DECISION node
+- Convert the sentence into a YES/NO question
+
+Examples:
+- "Agent resolves or escalates"
+  → Decision: "Is ticket resolved by agent?"
+
+YES → "Resolve Ticket"
+NO → "Escalate Ticket"
+
+
 
 ====================
 PROCESS TO CONVERT
@@ -522,10 +705,116 @@ ${text}
     let parsedDiagram;
     try {
       parsedDiagram = JSON.parse(cleanedText);
+      // 🔒 Deduplicate nodes by (type + text)
+      const nodeKeyMap = {};
+      const nodesToRemove = new Set();
+
+      parsedDiagram.nodes.forEach((node) => {
+        const key = `${node.type}::${normalizeNodeText(node.text)}`;
+
+        if (!nodeKeyMap[key]) {
+          nodeKeyMap[key] = node.id;
+        } else {
+          if (!nodeKeyMap[key]) {
+            nodeKeyMap[key] = node.id;
+          } else {
+            const keptId = nodeKeyMap[key];
+
+            // 🔧 MERGE TEXTS (avoid visual overlap confusion)
+            const keptNode = parsedDiagram.nodes.find(n => n.id === keptId);
+            if (keptNode && !keptNode.text.includes(node.text)) {
+              keptNode.text = keptNode.text + " / " + node.text;
+            }
+
+            nodesToRemove.add(node.id);
+          }
+
+          const removedId = node.id;
+
+          // Redirect all edges
+          parsedDiagram.edges.forEach((e) => {
+            if (e.from === removedId) e.from = keptId;
+            if (e.to === removedId) e.to = keptId;
+          });
+
+          nodesToRemove.add(removedId);
+        }
+      });
+
+      // Remove duplicate nodes
+      parsedDiagram.nodes = parsedDiagram.nodes.filter(
+        (n) => !nodesToRemove.has(n.id)
+      );
+
     } catch (err) {
       console.error("JSON parse error:", cleanedText);
       return res.status(500).json({ error: "Invalid JSON from Groq" });
     }
+
+    // FINAL SAFETY: Deduplicate nodes by (type + text)
+    const seen = {};
+    const toRemove = new Set();
+
+    parsedDiagram.nodes.forEach((node) => {
+      const key = `${node.type}::${normalizeNodeText(node.text)}`;
+
+      if (!seen[key]) {
+        seen[key] = node.id;
+      } else {
+        const keepId = seen[key];
+        const dropId = node.id;
+
+        parsedDiagram.edges.forEach((e) => {
+          if (e.from === dropId) e.from = keepId;
+          if (e.to === dropId) e.to = keepId;
+        });
+
+        toRemove.add(dropId);
+      }
+    });
+
+    parsedDiagram.nodes = parsedDiagram.nodes.filter(
+      (n) => !toRemove.has(n.id)
+    );
+
+    // 🔒 Collapse process → decision duplicates (verify + is verified)
+    const removeProcessIds = new Set();
+
+    parsedDiagram.edges.forEach((edge) => {
+      const fromNode = parsedDiagram.nodes.find(n => n.id === edge.from);
+      const toNode = parsedDiagram.nodes.find(n => n.id === edge.to);
+
+      if (
+        fromNode?.type === "process" &&
+        toNode?.type === "decision"
+      ) {
+        const fromMeaning = normalizeMeaning(fromNode.text);
+        const toMeaning = normalizeMeaning(toNode.text);
+
+        if (fromMeaning === toMeaning) {
+          // Redirect all incoming edges of process → decision
+          parsedDiagram.edges.forEach((e) => {
+            if (e.to === fromNode.id) {
+              e.to = toNode.id;
+            }
+          });
+
+          removeProcessIds.add(fromNode.id);
+        }
+      }
+    });
+
+    // Remove redundant process nodes
+    parsedDiagram.nodes = parsedDiagram.nodes.filter(
+      (n) => !removeProcessIds.has(n.id)
+    );
+
+    // Remove orphaned edges
+    parsedDiagram.edges = parsedDiagram.edges.filter(e =>
+      parsedDiagram.nodes.some(n => n.id === e.from) &&
+      parsedDiagram.nodes.some(n => n.id === e.to)
+    );
+
 
     return res.status(200).json(parsedDiagram);
 

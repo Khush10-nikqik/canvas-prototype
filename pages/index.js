@@ -2,39 +2,62 @@ import dynamic from "next/dynamic";
 import { Box, Button, TextField, Paper, Typography } from "@mui/material";
 import { useState } from "react";
 
-// Load Excalidraw only on client (no SSR)
+// Load Excalidraw ONLY on the client side (browser)
+// This prevents server-side rendering (SSR) errors
 const Excalidraw = dynamic(
-  () => import("@excalidraw/excalidraw").then((m) => m.Excalidraw),
-  { ssr: false }
+  () =>
+    // Dynamically import the excalidraw package
+    import("@excalidraw/excalidraw").then((module) => module.Excalidraw),
+
+  {
+    // Disable SSR so this component loads only in the browser
+    ssr: false,
+  }
 );
 
 // ---------- AI FLOW VALIDATION HELPERS ----------
 
 function classify(node) {
+  // Convert text to lowercase to make matching case-insensitive
   const t = node.text.toLowerCase();
 
-  if (/(error|fail|invalid|rejected|denied)/.test(t)) return "error";
+  // If text contains any error-related keywords → ERROR node
+  if (/(error|fail|invalid|rejected|denied)/.test(t)) {
+    return "error";
+  }
 
-  // 👇 End is NOT success
-  if (/(success|confirm|resolved|completed)/.test(t)) return "success";
+  // If text contains success-related keywords → SUCCESS node
+  // Note: this does NOT mean it is an end node
+  if (/(success|confirm|resolved|completed)/.test(t)) {
+    return "success";
+  }
 
-  if (node.type === "end") return "neutral";
+  // Explicitly mark end nodes as neutral (not success by default)
+  if (node.type === "end") {
+    return "neutral";
+  }
 
+  // Default classification for normal process steps
   return "normal";
 }
 
 
 function hasInvalidErrorFlow(diagram) {
+  // Create a map: nodeId → node classification
   const types = Object.fromEntries(
     diagram.nodes.map((n) => [n.id, classify(n)])
   );
 
-  return diagram.edges.some(
-    (e) =>
+  // Check if ANY edge connects:
+  // ERROR node → SUCCESS node
+  return diagram.edges.some((e) => {
+    return (
       types[e.from] === "error" &&
-      (types[e.to] === "success")
-  );
+      types[e.to] === "success"
+    );
+  });
 }
+
 
 
 function isIntentOnly(text) {
@@ -116,6 +139,14 @@ function convertToExcalidrawElements(diagram) {
     }
   });
 
+  diagram.edges.forEach((e) => {
+    const fromNode = diagram.nodes.find(n => n.id === e.from);
+    const toNode = diagram.nodes.find(n => n.id === e.to);
+
+    if (fromNode?.type === "decision" && toNode?.type === "decision") {
+      depth[toNode.id] += 0.5;
+    }
+  });
 
   // -------------------------
   // 2️⃣ Assign lanes (Yes → right, No → left)
@@ -123,9 +154,12 @@ function convertToExcalidrawElements(diagram) {
   diagram.nodes.forEach((n) => (nodeLane[n.id] = "center"));
 
   diagram.edges.forEach((e) => {
-    if (e.label === "Yes") nodeLane[e.to] = "yes";
-    if (e.label === "No") nodeLane[e.to] = "no";
+    if (!nodeLane[e.to] || nodeLane[e.to] === "center") {
+      if (e.label === "Yes") nodeLane[e.to] = "yes";
+      if (e.label === "No") nodeLane[e.to] = "no";
+    }
   });
+
 
   // -------------------------
   // 3️⃣ Render nodes
@@ -192,6 +226,7 @@ function convertToExcalidrawElements(diagram) {
     const to = nodePositions[edge.to];
     if (!from || !to) return;
 
+
     const fromNode = diagram.nodes.find(n => n.id === edge.from);
     const toNode = diagram.nodes.find(n => n.id === edge.to);
 
@@ -203,9 +238,42 @@ function convertToExcalidrawElements(diagram) {
     let fromX, fromY, toX, toY;
     let points = [];
 
+    // if (isLoop) {
+    //   // LOCAL LOOP — never cross lanes
+    //   fromX = from.x + NODE_WIDTH / 2;
+    //   fromY = from.y + fromHeight;
+
+    //   toX = to.x + NODE_WIDTH / 2;
+    //   toY = to.y;
+
+    //   points = [
+    //     [0, 0],
+    //     [0, 40],
+    //     [toX - fromX, 40],
+    //     [toX - fromX, toY - fromY]
+    //   ];
+    // }
+
+
     // Calculate TO point (always top center of target)
-    toX = to.x + NODE_WIDTH / 2;
-    toY = to.y;
+    if (toNode.type === "decision") {
+      const midY = to.y + getNodeHeight(toNode.text, true) / 2;
+
+      if (edge.label === "Yes") {
+        toX = to.x + NODE_WIDTH;
+        toY = midY;
+      } else if (edge.label === "No") {
+        toX = to.x;
+        toY = midY;
+      } else {
+        toX = to.x + NODE_WIDTH / 2;
+        toY = to.y;
+      }
+    } else {
+      toX = to.x + NODE_WIDTH / 2;
+      toY = to.y;
+    }
+
 
     // Calculate FROM point and create elbow routing for diamonds
     if (fromNode.type === "decision") {
@@ -315,20 +383,25 @@ function convertToExcalidrawElements(diagram) {
 }
 
 function enforceValidTermination(diagram) {
-  const endIds = diagram.nodes
-    .filter((n) => n.type === "end")
-    .map((n) => n.id);
+  for (const edge of diagram.edges) {
+    const fromNode = diagram.nodes.find(n => n.id === edge.from);
+    if (!fromNode) continue;
 
-  diagram.edges.forEach((e) => {
-    if (endIds.includes(e.from)) {
-      throw new Error("End node must not have outgoing edges");
+    if (fromNode.type === "end") {
+      return {
+        isValid: false,
+        message: `You cannot add steps after "${fromNode.text}". It is an end node.`
+      };
     }
-  });
+  }
+
+  return { isValid: true };
 }
 
 
+
 export default function Home() {
-  
+
   const [description, setDescription] = useState("");
   const [elements, setElements] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -355,7 +428,16 @@ export default function Home() {
       const data = await res.json();
       console.log("AI RESPONSE:", data);
 
-      if (data.nodes.length > 12) {
+      if (
+        !data ||
+        !Array.isArray(data.nodes) ||
+        !Array.isArray(data.edges)
+      ) {
+        alert(data?.error || "Unable to generate diagram. Please try again.");
+        return;
+      }
+
+      if (data.nodes.length > 20) {
         alert("Process too complex. Please simplify the description.");
         return;
       }
@@ -367,7 +449,13 @@ export default function Home() {
         alert("AI generated an invalid flow. Please try again.");
         return;
       }
-      enforceValidTermination(data);
+
+      const terminationCheck = enforceValidTermination(data);
+      if (!terminationCheck.isValid) {
+        alert(terminationCheck.message);
+        return;
+      }
+
 
       const convertedElements = convertToExcalidrawElements(data);
       setElements(convertedElements);
@@ -419,9 +507,15 @@ export default function Home() {
       setEditFeedback(""); // Clear feedback after successful edit
 
     } catch (error) {
-      console.error("Error editing diagram:", error);
-      alert("Failed to edit diagram. Please try again.");
-    } finally {
+      console.error("Diagram validation error:", error);
+
+      if (error.message?.includes("end node")) {
+        alert(error.message);
+      } else {
+        alert("Failed to update diagram. Please try again.");
+      }
+    }
+    finally {
       setEditLoading(false);
     }
   };
