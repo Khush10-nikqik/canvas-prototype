@@ -479,36 +479,6 @@ All reasoning and flowchart generation MUST be based ONLY
 on the corrected sentence.
 
 
-Step 1: Normalize the user input
-- Correct spelling and grammatical mistakes.
-- Rephrase the sentence into clear, simple English.
-- If the actor (who is performing the action) is missing or unclear, assume a reasonable default actor such as:
-  - "User"
-  - "Employee"
-  - "Customer"
-- If the workflow subject is unclear, infer it from context.
-
-Step 2: Validate workflow logic
-- Ensure the workflow follows standard flowchart rules:
-  - Start → Process → Decision → End
-  - Process nodes must NOT have Yes/No branches.
-  - Decision nodes must always be represented as diamonds.
-- Remove unnecessary or invalid decisions.
-
-Step 3: Generate the flowchart structure
-- Use ONLY the corrected and normalized version of the input.
-- Produce a logical, minimal, and clean workflow.
-- Avoid over-complicating the flow.
-
-Important rules:
-- Do NOT use the raw user input directly.
-- Do NOT guess complex business logic.
-- If the input is very short or unclear, generate a simple and safe flow.
-
-Output ONLY the final flowchart structure.
-Do NOT explain your reasoning.
-
-
 
 The user may include words like "arrows", "stages", "steps", "flowchart", 
 "diagram" in their description. These are META-INSTRUCTIONS about the format, 
