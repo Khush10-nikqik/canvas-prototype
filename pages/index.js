@@ -122,11 +122,18 @@ function convertToExcalidrawElements(diagram) {
 
     if (!fromNode || !toNode) return;
 
-    // 🚫 Retry loops must NOT push nodes downward
-    if (isRetryNode(fromNode.text)) return;
+    // ✅ Retry / correction nodes must stay on same level
+    if (isRetryNode(toNode.text)) {
+      depth[toNode.id] = depth[fromNode.id];
+      return;
+    }
 
-    depth[e.to] = Math.max(depth[e.to], depth[e.from] + 1);
+    depth[toNode.id] = Math.max(
+      depth[toNode.id],
+      depth[fromNode.id] + 1
+    );
   });
+
 
   // Second pass: force decisions AFTER their prerequisites
   diagram.nodes.forEach((node) => {
@@ -139,14 +146,19 @@ function convertToExcalidrawElements(diagram) {
     }
   });
 
+  // ✅ FIX: Decisions must be placed BELOW their prerequisites
   diagram.edges.forEach((e) => {
     const fromNode = diagram.nodes.find(n => n.id === e.from);
     const toNode = diagram.nodes.find(n => n.id === e.to);
 
-    if (fromNode?.type === "decision" && toNode?.type === "decision") {
-      depth[toNode.id] += 0.5;
+    if (toNode?.type === "decision") {
+      depth[toNode.id] = Math.max(
+        depth[toNode.id],
+        depth[e.from] + 1
+      );
     }
   });
+
 
   // -------------------------
   // 2️⃣ Assign lanes (Yes → right, No → left)
@@ -159,6 +171,16 @@ function convertToExcalidrawElements(diagram) {
       if (e.label === "No") nodeLane[e.to] = "no";
     }
   });
+  // ✅ FIX: End nodes inherit lane from their parent
+  diagram.edges.forEach((e) => {
+    const fromNode = diagram.nodes.find(n => n.id === e.from);
+    const toNode = diagram.nodes.find(n => n.id === e.to);
+
+    if (toNode?.type === "end" && nodeLane[e.from]) {
+      nodeLane[e.to] = nodeLane[e.from];
+    }
+  });
+
 
 
   // -------------------------
@@ -314,26 +336,19 @@ function convertToExcalidrawElements(diagram) {
         ];
       }
     } else {
-      // Regular nodes: exit from bottom center
+      // ✅ NON-DECISION NODES: ALWAYS STRAIGHT DOWN
       fromX = from.x + NODE_WIDTH / 2;
       fromY = from.y + fromHeight;
 
-      // Use elbow routing if target is horizontally offset
-      if (Math.abs(toX - fromX) > 50) {
-        points = [
-          [0, 0],                      // Start at bottom center
-          [0, 30],                     // Go down a bit
-          [toX - fromX, 30],           // Go horizontal to target X
-          [toX - fromX, toY - fromY]   // Go down to target Y
-        ];
-      } else {
-        // Straight down if aligned
-        points = [
-          [0, 0],
-          [toX - fromX, toY - fromY]
-        ];
-      }
+      toX = to.x + NODE_WIDTH / 2;
+      toY = to.y;
+
+      points = [
+        [0, 0],
+        [0, toY - fromY]
+      ];
     }
+
 
     elements.push({
       id: `${edge.from}-${edge.to}`,
@@ -433,6 +448,11 @@ export default function Home() {
         !Array.isArray(data.nodes) ||
         !Array.isArray(data.edges)
       ) {
+        if (data.nodes.some(n => !n.id || !n.type || !n.text)) {
+          alert("Invalid diagram generated. Please try again.");
+          return;
+        }
+
         alert(data?.error || "Unable to generate diagram. Please try again.");
         return;
       }

@@ -1,5 +1,7 @@
 import redis from "../../lib/redis";
-import Groq from "groq-sdk";
+// import Groq from "groq-sdk";
+import { GoogleGenerativeAI } from "@google/generative-ai";
+
 
 // const groq = new Groq({
 //   apiKey: process.env.GROQ_API_KEY,
@@ -8,8 +10,8 @@ const PER_KEY_LIMIT = 25;
 const WINDOW_SECONDS = 60;
 
 const API_KEYS = [
-  { name: "key1", value: process.env.GROQ_API_KEY },
-  { name: "key2", value: process.env.GROQ_API_KEY_1 },
+  { name: "key1", value: process.env.GEMINI_API_KEY_1 },
+  { name: "key2", value: process.env.GEMINI_API_KEY_2 },
 ].filter(k => k.value);
 
 
@@ -151,7 +153,13 @@ export default async function handler(req, res) {
     });
   }
 
-  const groq = new Groq({ apiKey });
+  // const groq = new Groq({ apiKey });
+
+  const genAI = new GoogleGenerativeAI(apiKey);
+  const model = genAI.getGenerativeModel({
+    model: "gemini-2.5-flash",
+  });
+
 
 
   try {
@@ -315,6 +323,8 @@ OUTPUT RULES (STRICT)
 - Do NOT include explanations, comments, or markdown
 - Do NOT wrap output in code blocks
 - Do NOT add extra text before or after JSON
+- NEVER include any text, explanation, or sentence before or after the JSON object
+
 
 ====================
 JSON FORMAT (EXACT)
@@ -655,22 +665,35 @@ ${text}
     }
 
 
-    const completion = await groq.chat.completions.create({
-      model: "llama-3.1-8b-instant", // ✅ Groq model
-      messages: [
-        { role: "user", content: prompt }
-      ],
-      temperature: 0,
-    });
+    // const completion = await groq.chat.completions.create({
+    //   model: "llama-3.1-8b-instant", // ✅ Groq model
+    //   messages: [
+    //     { role: "user", content: prompt }
+    //   ],
+    //   temperature: 0,
+    // });
 
-    const responseText =
-      completion.choices[0]?.message?.content || "";
+
+
+    // const responseText =
+    //   completion.choices[0]?.message?.content || "";
+
+    const result = await model.generateContent(prompt);
+    const responseText = result.response.text() || "";
 
     // Remove markdown if model adds it
-    const cleanedText = responseText
+    let cleanedText = responseText
       .replace(/```json/g, "")
       .replace(/```/g, "")
       .trim();
+
+    const firstBrace = cleanedText.indexOf("{");
+    if (firstBrace !== -1) {
+      cleanedText = cleanedText.slice(firstBrace);
+    }
+
+    cleanedText = cleanedText.replace(/,\s*([\]}])/g, "$1");
+
 
     let parsedDiagram;
     try {
@@ -715,6 +738,13 @@ ${text}
       parsedDiagram.nodes = parsedDiagram.nodes.filter(
         (n) => !nodesToRemove.has(n.id)
       );
+      // ✅ FIX 3: Remove edges pointing to non-existent nodes
+      const nodeIds = new Set(parsedDiagram.nodes.map(n => n.id));
+
+      parsedDiagram.edges = parsedDiagram.edges.filter(
+        e => nodeIds.has(e.from) && nodeIds.has(e.to)
+      );
+
 
     } catch (err) {
       console.error("JSON parse error:", cleanedText);
@@ -790,6 +820,6 @@ ${text}
 
   } catch (err) {
     console.error(err);
-    return res.status(500).json({ error: "Groq failed" });
+    return res.status(500).json({ error: "Gemini failed" });
   }
 }
