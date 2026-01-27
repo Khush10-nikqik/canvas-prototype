@@ -15,6 +15,7 @@
     "@google/generative-ai": "^0.24.1",
     "@mui/material": "^7.3.7",
     "@upstash/redis": "^1.36.1",
+    "dagre": "^0.8.5",
     "groq-sdk": "^0.37.0",
     "ioredis": "^5.9.2",
     "next": "16.1.2",

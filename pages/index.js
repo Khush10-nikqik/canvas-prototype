@@ -1,6 +1,7 @@
 import dynamic from "next/dynamic";
-import { Box, Button, TextField, Paper, Typography } from "@mui/material";
+import { Box, Button, TextField, Paper, Typography, TextareaAutosize } from "@mui/material";
 import { useState } from "react";
+import dagre from "dagre";
 
 // Load Excalidraw ONLY on the client side (browser)
 // This prevents server-side rendering (SSR) errors
@@ -21,26 +22,13 @@ function classify(node) {
   // Convert text to lowercase to make matching case-insensitive
   const t = node.text.toLowerCase();
 
-  // If text contains any error-related keywords → ERROR node
-  if (/(error|fail|invalid|rejected|denied)/.test(t)) {
-    return "error";
-  }
-
-  // If text contains success-related keywords → SUCCESS node
-  // Note: this does NOT mean it is an end node
-  if (/(success|confirm|resolved|completed)/.test(t)) {
-    return "success";
-  }
-
-  // Explicitly mark end nodes as neutral (not success by default)
-  if (node.type === "end") {
-    return "neutral";
-  }
+  if (/(error|fail|invalid|rejected|denied)/.test(t)) return "error";
+  if (/(success|confirm|resolved|completed)/.test(t)) return "success";
+  if (node.type === "end") return "neutral";
 
   // Default classification for normal process steps
   return "normal";
 }
-
 
 function hasInvalidErrorFlow(diagram) {
   // Create a map: nodeId → node classification
@@ -58,15 +46,13 @@ function hasInvalidErrorFlow(diagram) {
   });
 }
 
-
-
 function isIntentOnly(text) {
   return text.split(".").length <= 1 && text.length < 50;
 }
 
 function getNodeHeight(text, isDecision) {
-  const charsPerLine = isDecision ? 15 : 20;            // smaller = safer wrap
-  const lineHeight = 20;             // font-safe
+  const charsPerLine = isDecision ? 15 : 20;
+  const lineHeight = 20;
   const padding = isDecision ? 20 : 20;
 
   const lines = Math.ceil(text.length / charsPerLine);
@@ -75,7 +61,6 @@ function getNodeHeight(text, isDecision) {
 
 function getNodeWidth(text, isDecision) {
   if (isDecision) {
-    // Diamonds need more width for diagonal edges
     const baseWidth = 220;
     const extraWidth = Math.min(text.length * 2, 80);
     return baseWidth + extraWidth;
@@ -83,130 +68,100 @@ function getNodeWidth(text, isDecision) {
   return 220;
 }
 
+// ---------- DAGRE LAYOUT ----------
 
-function isRetryNode(text) {
-  return /retry|try again|reattempt/i.test(text);
+function layoutWithDagre(diagram) {
+  // Create a new directed graph
+  const g = new dagre.graphlib.Graph();
+
+  // Set graph properties
+  g.setGraph({
+    rankdir: 'TB',      // Top to Bottom
+    nodesep: 150,       // Horizontal spacing between nodes
+    ranksep: 100,       // Vertical spacing between ranks
+    marginx: 50,
+    marginy: 50
+  });
+
+  // Default edge label
+  g.setDefaultEdgeLabel(() => ({}));
+
+  // Add nodes with their dimensions
+  diagram.nodes.forEach(node => {
+    const width = getNodeWidth(node.text, node.type === 'decision');
+    const height = getNodeHeight(node.text, node.type === 'decision');
+
+    g.setNode(node.id, {
+      width,
+      height,
+      node // Store original node data
+    });
+  });
+
+  // Add edges
+  const sortedEdges = [...diagram.edges].sort((a, b) => {
+    if (!a.label || !b.label) return 0;
+    if (a.label === "No" && b.label === "Yes") return -1;
+    if (a.label === "Yes" && b.label === "No") return 1;
+    return 0;
+  });
+
+  sortedEdges.forEach(edge => {
+    g.setEdge(edge.from, edge.to);
+  });
+
+
+  // Run dagre layout algorithm
+  dagre.layout(g);
+
+  // Extract positioned nodes
+  const positions = {};
+  g.nodes().forEach(id => {
+    const node = g.node(id);
+    positions[id] = {
+      x: node.x - node.width / 2,  // Dagre returns center, we need top-left
+      y: node.y - node.height / 2,
+      width: node.width,
+      height: node.height
+    };
+  });
+
+  // Extract edge routing points
+  const edgePoints = {};
+  g.edges().forEach(edge => {
+    const points = g.edge(edge);
+    edgePoints[`${edge.v}-${edge.w}`] = points;
+  });
+
+  return { positions, edgePoints };
 }
 
+// ---------- CONVERT TO EXCALIDRAW ----------
 
-// Convert AI JSON → Excalidraw elements (SAFE)
 function convertToExcalidrawElements(diagram) {
   if (!diagram?.nodes || !diagram?.edges) return [];
 
+  const { positions, edgePoints } = layoutWithDagre(diagram);
   const elements = [];
-  const nodePositions = {};
-  const nodeLane = {};
-
-  const START_Y = 80;
-  const GAP_Y = 160;
-
-  const LANES = {
-    no: 150,
-    center: 500,
-    yes: 850,
-  };
-
-  const NODE_WIDTH = 220;
-  // const NODE_HEIGHT = 60;
 
   // -------------------------
-  // 1️⃣ Calculate node depth (top → bottom)
-  // -------------------------
-  const depth = {};
-  diagram.nodes.forEach((n) => (depth[n.id] = 0));
-
-  // First pass: normal forward flow
-  diagram.edges.forEach((e) => {
-    const fromNode = diagram.nodes.find(n => n.id === e.from);
-    const toNode = diagram.nodes.find(n => n.id === e.to);
-
-    if (!fromNode || !toNode) return;
-
-    // ✅ Retry / correction nodes must stay on same level
-    if (isRetryNode(toNode.text)) {
-      depth[toNode.id] = depth[fromNode.id];
-      return;
-    }
-
-    depth[toNode.id] = Math.max(
-      depth[toNode.id],
-      depth[fromNode.id] + 1
-    );
-  });
-
-
-  // Second pass: force decisions AFTER their prerequisites
-  diagram.nodes.forEach((node) => {
-    if (node.type === "decision") {
-      diagram.edges
-        .filter(e => e.to === node.id)
-        .forEach(e => {
-          depth[node.id] = Math.max(depth[node.id], depth[e.from] + 1);
-        });
-    }
-  });
-
-  // ✅ FIX: Decisions must be placed BELOW their prerequisites
-  diagram.edges.forEach((e) => {
-    const fromNode = diagram.nodes.find(n => n.id === e.from);
-    const toNode = diagram.nodes.find(n => n.id === e.to);
-
-    if (toNode?.type === "decision") {
-      depth[toNode.id] = Math.max(
-        depth[toNode.id],
-        depth[e.from] + 1
-      );
-    }
-  });
-
-
-  // -------------------------
-  // 2️⃣ Assign lanes (Yes → right, No → left)
-  // -------------------------
-  diagram.nodes.forEach((n) => (nodeLane[n.id] = "center"));
-
-  diagram.edges.forEach((e) => {
-    if (!nodeLane[e.to] || nodeLane[e.to] === "center") {
-      if (e.label === "Yes") nodeLane[e.to] = "yes";
-      if (e.label === "No") nodeLane[e.to] = "no";
-    }
-  });
-  // ✅ FIX: End nodes inherit lane from their parent
-  diagram.edges.forEach((e) => {
-    const fromNode = diagram.nodes.find(n => n.id === e.from);
-    const toNode = diagram.nodes.find(n => n.id === e.to);
-
-    if (toNode?.type === "end" && nodeLane[e.from]) {
-      nodeLane[e.to] = nodeLane[e.from];
-    }
-  });
-
-
-
-  // -------------------------
-  // 3️⃣ Render nodes
+  // 1️⃣ Render nodes
   // -------------------------
   diagram.nodes.forEach((node) => {
-    const x = LANES[nodeLane[node.id]];
-    const y = START_Y + depth[node.id] * GAP_Y;
-
-    nodePositions[node.id] = { x, y };
+    const pos = positions[node.id];
+    if (!pos) return;
 
     const isDecision = node.type === "decision";
-    const height = getNodeHeight(node.text, isDecision);
-
     const isStart = node.type === "start";
     const isEnd = node.type === "end";
-
-
 
     elements.push({
       id: node.id,
       type: isDecision ? "diamond" : isStart || isEnd ? "ellipse" : "rectangle",
-      x,
-      y,
-      width: NODE_WIDTH,
-      height,
+      x: pos.x,
+      y: pos.y,
+      width: pos.width,
+      height: pos.height,
       strokeColor: "#1e1e1e",
       backgroundColor: isStart
         ? "#e8f5e9"
@@ -215,6 +170,7 @@ function convertToExcalidrawElements(diagram) {
           : "transparent",
       fillStyle: "solid",
       strokeWidth: 2,
+      // locked: true,
       roughness: 0,
       opacity: 100,
       seed: Math.floor(Math.random() * 100000),
@@ -227,126 +183,135 @@ function convertToExcalidrawElements(diagram) {
     elements.push({
       id: `${node.id}-text`,
       type: "text",
-      x: x + 12,
-      y: y + 12,
-      width: NODE_WIDTH - 24,
-      height: height - 24,
+      x: pos.x + 12,
+      y: pos.y + 12,
+      width: pos.width - 24,
+      height: pos.height - 24,
       text: node.text,
       fontSize: 12,
       textAlign: "center",
       verticalAlign: "middle",
       containerId: node.id,
+      boundToContainer: true,
+      autoResize: false,
+      
     });
   });
 
-
   // -------------------------
-  // 4️⃣ Render arrows + labels
+  // 2️⃣ Render arrows with smart routing
   // -------------------------
   diagram.edges.forEach((edge) => {
-    const from = nodePositions[edge.from];
-    const to = nodePositions[edge.to];
-    if (!from || !to) return;
+    const fromPos = positions[edge.from];
+    const toPos = positions[edge.to];
+    if (!fromPos || !toPos) return;
 
 
     const fromNode = diagram.nodes.find(n => n.id === edge.from);
     const toNode = diagram.nodes.find(n => n.id === edge.to);
 
-    const fromHeight = getNodeHeight(
-      fromNode.text,
-      fromNode.type === "decision"
-    );
-
     let fromX, fromY, toX, toY;
-    let points = [];
+    let points;
 
-    // if (isLoop) {
-    //   // LOCAL LOOP — never cross lanes
-    //   fromX = from.x + NODE_WIDTH / 2;
-    //   fromY = from.y + fromHeight;
-
-    //   toX = to.x + NODE_WIDTH / 2;
-    //   toY = to.y;
-
-    //   points = [
-    //     [0, 0],
-    //     [0, 40],
-    //     [toX - fromX, 40],
-    //     [toX - fromX, toY - fromY]
-    //   ];
-    // }
-
-
-    // Calculate TO point (always top center of target)
-    if (toNode.type === "decision") {
-      const midY = to.y + getNodeHeight(toNode.text, true) / 2;
+    // Determine FROM connection point
+    if (fromNode.type === "decision") {
+      const midY = fromPos.y + fromPos.height / 2;
 
       if (edge.label === "Yes") {
-        toX = to.x + NODE_WIDTH;
-        toY = midY;
+        // Exit from RIGHT corner of diamond
+        fromX = fromPos.x + fromPos.width;
+        fromY = midY;
       } else if (edge.label === "No") {
-        toX = to.x;
-        toY = midY;
+        // Exit from LEFT corner of diamond
+        fromX = fromPos.x;
+        fromY = midY;
       } else {
-        toX = to.x + NODE_WIDTH / 2;
-        toY = to.y;
+        // Exit from BOTTOM of diamond
+        fromX = fromPos.x + fromPos.width / 2;
+        fromY = fromPos.y + fromPos.height;
       }
     } else {
-      toX = to.x + NODE_WIDTH / 2;
-      toY = to.y;
+      // Regular nodes - exit from BOTTOM center
+      fromX = fromPos.x + fromPos.width / 2;
+      fromY = fromPos.y + fromPos.height;
     }
 
+    // Determine TO connection point based on relative position
+    const targetCenterX = toPos.x + toPos.width / 2;
+    const targetCenterY = toPos.y + toPos.height / 2;
 
-    // Calculate FROM point and create elbow routing for diamonds
-    if (fromNode.type === "decision") {
-      const midY = from.y + fromHeight / 2;
+    // Determine best entry side for target
+    const dx = targetCenterX - fromX;
+    const dy = targetCenterY - fromY;
 
-      if (edge.label === "No") {
-        // Exit from LEFT corner
-        fromX = from.x;
-        fromY = midY;
-
-        // Elbow routing: horizontal first, then vertical
-        points = [
-          [0, 0],                      // Start at left corner
-          [toX - fromX, 0],            // Go horizontal to target X
-          [toX - fromX, toY - fromY]   // Go down to target Y
-        ];
-
-      } else if (edge.label === "Yes") {
-        // Exit from RIGHT corner
-        fromX = from.x + NODE_WIDTH;
-        fromY = midY;
-
-        // Elbow routing: horizontal first, then vertical
-        points = [
-          [0, 0],                      // Start at right corner
-          [toX - fromX, 0],            // Go horizontal to target X
-          [toX - fromX, toY - fromY]   // Go down to target Y
-        ];
-
+    if (toNode.type === "decision" || toNode.type === "start" || toNode.type === "end") {
+      // For special shapes, connect to center edges
+      if (Math.abs(dx) > Math.abs(dy)) {
+        // Horizontal approach - connect to left or right
+        if (dx > 0) {
+          toX = toPos.x + toPos.width; // Connect to left side
+          toY = targetCenterY;
+        } else {
+          toX = toPos.x;// Connect to right side
+          toY = targetCenterY;
+        }
       } else {
-        // No label - exit from bottom (straight down)
-        fromX = from.x + NODE_WIDTH / 2;
-        fromY = from.y + fromHeight;
+        // Vertical approach - connect to top or bottom
+        if (dy > 0) {
+          toX = targetCenterX;
+          toY = toPos.y; // Connect to top
+        } else {
+          toX = targetCenterX;
+          toY = toPos.y + toPos.height; // Connect to bottom
+        }
+      }
+    } else {
+      // ALWAYS enter rectangles from the TOP
+      toX = targetCenterX;
+      toY = toPos.y;
+    }
 
+    // Create routing based on FROM node type
+    if (fromNode.type === "decision") {
+      if (edge.label === "Yes" || edge.label === "No") {
+        // L-shaped routing for Yes/No branches
+        const horizontalStep = edge.label === "Yes" ? 60 : -60;
+        const midY = (fromY + toY) / 2;
+
+        points = [
+          [0, 0],                           // Start at corner
+          [horizontalStep, 0],              // Go horizontal first
+          [horizontalStep, midY - fromY],   // Go down to middle
+          [toX - fromX, midY - fromY],      // Go to target X
+          [toX - fromX, toY - fromY]        // Go to target Y
+        ];
+      } else {
+        // Straight or simple routing for unlabeled edges
         points = [
           [0, 0],
           [toX - fromX, toY - fromY]
         ];
       }
     } else {
-      // ✅ NON-DECISION NODES: ALWAYS STRAIGHT DOWN
-      fromX = from.x + NODE_WIDTH / 2;
-      fromY = from.y + fromHeight;
+      // Regular nodes - use elbow routing
+      const horizontalOffset = Math.abs(toX - fromX);
 
-      toX = to.x + NODE_WIDTH / 2;
-      toY = to.y;
-
-      points = [
-        [0, 0],
-        [0, toY - fromY]
-      ];
+      if (horizontalOffset > 30) {
+        // Need horizontal routing
+        const verticalStep = 40;
+        points = [
+          [0, 0],                           // Start
+          [0, verticalStep],                // Go down
+          [toX - fromX, verticalStep],      // Go horizontal
+          [toX - fromX, toY - fromY]        // Go to target
+        ];
+      } else {
+        // Vertical alignment - straight line
+        points = [
+          [0, 0],
+          [toX - fromX, toY - fromY]
+        ];
+      }
     }
 
 
@@ -362,17 +327,21 @@ function convertToExcalidrawElements(diagram) {
       roughness: 0,
     });
 
+    // Add edge labels
     if (edge.label) {
       let labelX, labelY;
 
       if (fromNode.type === "decision") {
-        // Position label near the diamond exit point
+        // Position label near the decision exit point
         if (edge.label === "No") {
-          labelX = fromX - 35;
+          labelX = fromX - 40;
           labelY = fromY - 15;
         } else if (edge.label === "Yes") {
           labelX = fromX + 10;
           labelY = fromY - 15;
+        } else {
+          labelX = (fromX + toX) / 2 - 20;
+          labelY = (fromY + toY) / 2 - 10;
         }
       } else {
         labelX = (fromX + toX) / 2 - 20;
@@ -413,15 +382,14 @@ function enforceValidTermination(diagram) {
   return { isValid: true };
 }
 
-
-
 export default function Home() {
 
   const [description, setDescription] = useState("");
   const [elements, setElements] = useState([]);
   const [loading, setLoading] = useState(false);
+  
 
-  // NEW: State for edit feature
+  // State for edit feature
   const [currentDiagram, setCurrentDiagram] = useState(null);
   const [editFeedback, setEditFeedback] = useState("");
   const [editLoading, setEditLoading] = useState(false);
@@ -437,7 +405,7 @@ export default function Home() {
       const res = await fetch("/api/generate-diagrams", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: description, intentOnly, }),
+        body: JSON.stringify({ text: description }),
       });
 
       const data = await res.json();
@@ -462,8 +430,7 @@ export default function Home() {
         return;
       }
 
-
-      // ❌ Block invalid error → success flows
+      // Block invalid error → success flows
       if (hasInvalidErrorFlow(data)) {
         console.error("Invalid flow: error node leads to success");
         alert("AI generated an invalid flow. Please try again.");
@@ -479,8 +446,8 @@ export default function Home() {
 
       const convertedElements = convertToExcalidrawElements(data);
       setElements(convertedElements);
-      setCurrentDiagram(data); // Store the diagram data
-      setShowEditPanel(true); // Show edit panel after generation
+      setCurrentDiagram(data);
+      setShowEditPanel(true);
 
     } catch (error) {
       console.error("Error generating diagram:", error);
@@ -489,7 +456,7 @@ export default function Home() {
     }
   };
 
-  // NEW: Edit with AI function
+  // Edit with AI function
   const editWithAI = async () => {
     if (!editFeedback || !currentDiagram) return;
 
@@ -524,7 +491,7 @@ export default function Home() {
       const convertedElements = convertToExcalidrawElements(data);
       setElements(convertedElements);
       setCurrentDiagram(data);
-      setEditFeedback(""); // Clear feedback after successful edit
+      setEditFeedback("");
 
     } catch (error) {
       console.error("Diagram validation error:", error);
@@ -597,12 +564,11 @@ export default function Home() {
       </Paper>
 
       {/* Flowchart Canvas */}
-      <Box sx={{ flex: 1, border: "1px solid #ddd", borderRadius: 1, overflow: "hidden" }}>
+      <Box sx={{ flex: 1, border: "1px solid #ddd", borderRadius: 1, overflow: "hidden"}} onDoubleClick={(e) => e.stopPropagation()}>
         <Excalidraw
           key={JSON.stringify(elements)}
           initialData={{ elements }}
         />
-
       </Box>
     </Box>
   );
