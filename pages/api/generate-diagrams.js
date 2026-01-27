@@ -422,6 +422,12 @@ For EVERY decision node:
 - "Yes" represents success / valid / resolved / approved
 - "No" represents failure / invalid / not resolved / rejected
 
+EDGE LABEL RULE (MANDATORY):
+
+- ONLY decision nodes may have labeled edges
+- Edge labels are allowed ONLY for decision nodes
+- Non-decision nodes MUST NOT have edge labels
+- Non-decision nodes MUST use an unlabeled single edge (implicit "Continue")
 ====================
 FLOW CORRECTNESS (MANDATORY)
 ====================
