@@ -1,9 +1,11 @@
 import redis from "../../lib/redis";
 import Groq from "groq-sdk";
+import { GoogleGenerativeAI } from "@google/generative-ai";
 
-// const groq = new Groq({
-//   apiKey: process.env.GROQ_API_KEY,
-// });
+
+const groq = new Groq({
+  apiKey: process.env.GROQ_API_KEY,
+});
 const PER_KEY_LIMIT = 25;
 const WINDOW_SECONDS = 60;
 
@@ -119,6 +121,56 @@ async function getAvailableApiKey(redis) {
   return null;
 }
 
+function normalizeInput(text) {
+  const words = text.trim().split(/\s+/);
+  if (words.length < 4) {
+    return `Create a simple, linear onboarding workflow with clear start and end for: ${text}.
+Do not include retries or multiple decisions.`;
+  }
+  return text;
+}
+
+function enforceNoPathDoesNotReachSuccess(diagram) {
+  const nodeMap = Object.fromEntries(
+    diagram.nodes.map(n => [n.id, n])
+  );
+
+  const successEndIds = diagram.nodes
+    .filter(n =>
+      n.type === "end" &&
+      !/error|fail|reject|invalid/i.test(n.text)
+    )
+    .map(n => n.id);
+
+  const edgesFrom = {};
+  diagram.edges.forEach(e => {
+    if (!edgesFrom[e.from]) edgesFrom[e.from] = [];
+    edgesFrom[e.from].push(e);
+  });
+
+  function dfs(startId, visited = new Set()) {
+    if (visited.has(startId)) return false;
+    visited.add(startId);
+
+    if (successEndIds.includes(startId)) return true;
+
+    const outgoing = edgesFrom[startId] || [];
+    return outgoing.some(e => dfs(e.to, visited));
+  }
+
+  diagram.edges.forEach(edge => {
+    const fromNode = nodeMap[edge.from];
+    if (fromNode?.type === "decision" && edge.label === "No") {
+      if (dfs(edge.to)) {
+        throw new Error(
+          `Invalid flow: 'No' path from decision "${fromNode.text}" reaches a success end`
+        );
+      }
+    }
+  });
+}
+
+
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Only POST allowed" });
@@ -132,7 +184,10 @@ export default async function handler(req, res) {
     });
   }
 
+  // const groq = new Groq({ apiKey });
   const groq = new Groq({ apiKey });
+
+
 
 
   try {
@@ -185,18 +240,52 @@ ${feedback}
 MODIFICATION TYPES:
 
 A) CHANGE NODE TEXT (most common):
-   - Find node by matching current text (case-insensitive, partial match OK)
-   - Change ONLY the "text" field
-   - Keep "id" and "type" unchanged
-   - Example: "change Send OTP to User to Send OTP on WhatsApp"
-     → Find node with text containing "Send OTP to User"
-     → Change its text to "Send OTP on WhatsApp"
-     → Keep everything else identical
+   STRICT WORD / PHRASE REPLACEMENT (HIGHEST PRIORITY):
+
+If the user feedback CONTAINS any of the following intents
+(case-insensitive):
+
+- "replace X with Y"
+- "replace Y by X"
+- "change X to Y"
+- "change X with Y"
+- "use X instead of Y"
+- "rename X as Y"
+
+THEN you MUST treat the request as an EXACT WORD REPLACEMENT.
+
+This rule applies EVEN IF:
+- the sentence does NOT start with these words
+- polite phrases exist ("please", "can you", etc.)
+- additional context text is present
+
+REPLACEMENT DIRECTION RULE (MANDATORY):
+
+For phrases of the form:
+- "replace A with B"
+
+You MUST interpret this as:
+- A = text to REMOVE (source)
+- B = text to INSERT (target)
+
+
+TREPLACEMENT EXTRACTION ORDER (MANDATORY):
+
+1. Identify the SOURCE phrase (Y) — the text to be replaced
+2. Identify the TARGET phrase (X) — the replacement text
+3. Perform a direct string replacement on node.text
+4. Do NOT reinterpret meaning
+5. Do NOT rephrase surrounding words
 
 B) ADD NEW NODE:
    - Insert new node with new ID
    - Add appropriate edges
    - Keep all existing nodes unchanged
+
+ If node Y is an END node:
+   - You MUST NOT add any node after it
+   - You MUST return the original flowchart unchanged
+
 
 C) REMOVE NODE:
    - Remove the node
@@ -208,29 +297,34 @@ D) CHANGE DECISION/TYPE:
    - Change only the "type" field
    - Keep id and adjust text if needed
 
-E) STRICT WORD / PHRASE REPLACEMENT (HIGHEST PRIORITY):
-IMPORTANT:
-If the user feedback starts with "Replace",
-you MUST perform an EXACT word replacement in node.text.
-No interpretation. No rephrasing.
+STRICT WORD / PHRASE REPLACEMENT (HIGHEST PRIORITY):
 
-If the user feedback matches patterns like:
+If the user feedback CONTAINS any of the following intents
+(case-insensitive):
+
+- "replace X with Y"
+- "replace Y by X"
+- "change X to Y"
+- "change X with Y"
 - "use X instead of Y"
-- "replace Y with X"
-- "change word Y to X"
-- "rename Y as X"
+- "rename X as Y"
 
-THEN you MUST:
+THEN you MUST treat the request as an EXACT WORD REPLACEMENT.
 
-1. Find the node whose "text" contains Y (case-insensitive, partial match allowed)
-2. Replace ONLY the matched word or phrase Y with X
-3. DO NOT:
-   - Change node id
-   - Change node type
-   - Change edges
-   - Rephrase other words
-   - Add or remove nodes
-4. Preserve spacing, punctuation, and remaining text exactly
+This rule applies EVEN IF:
+- the sentence does NOT start with these words
+- polite phrases exist ("please", "can you", etc.)
+- additional context text is present
+
+
+TREPLACEMENT EXTRACTION ORDER (MANDATORY):
+
+1. Identify the SOURCE phrase (Y) — the text to be replaced
+2. Identify the TARGET phrase (X) — the replacement text
+3. Perform a direct string replacement on node.text
+4. Do NOT reinterpret meaning
+5. Do NOT rephrase surrounding words
+
 
 EXAMPLE:
 Node text: "Approve Ticket Request"
@@ -257,6 +351,8 @@ OUTPUT RULES (STRICT)
 - Do NOT include explanations, comments, or markdown
 - Do NOT wrap output in code blocks
 - Do NOT add extra text before or after JSON
+- NEVER include any text, explanation, or sentence before or after the JSON object
+
 
 ====================
 JSON FORMAT (EXACT)
@@ -289,6 +385,33 @@ EDGE RULES
   - another process
   - OR an end node
 - If an end node exists, the last process MUST connect to it
+
+NO-OP RULE (MANDATORY):
+If the user feedback does NOT clearly match any modification type
+(A–E) OR no matching node is found,
+you MUST return the ORIGINAL flowchart unchanged.
+
+OR-DECISION RULE (MANDATORY):
+
+If a sentence or clause contains words like:
+- "or"
+- "either"
+- "otherwise"
+
+AND it describes alternative outcomes or choices,
+
+You MUST:
+- Create a DECISION node
+- Convert the sentence into a YES/NO question
+
+Examples:
+- "Agent resolves or escalates"
+  → Decision: "Is ticket resolved by agent?"
+
+YES → "Resolve Ticket"
+NO → "Escalate Ticket"
+
+
 
 ====================
 DECISION LOGIC (CRITICAL)
@@ -381,24 +504,36 @@ MODIFICATION INSTRUCTIONS
       prompt = `
 You are an AI Flowchart Automator for ITSM processes.
 
-Your task is to convert a natural-language process description into a
-logically correct flowchart represented as STRICT JSON.
+Convert a natural-language process description into a logically correct
+flowchart represented as STRICT JSON.
 
-The user may include words like "arrows", "stages", "steps", "flowchart", 
-"diagram" in their description. These are META-INSTRUCTIONS about the format, 
-NOT actual process steps. Ignore these words and extract only the actual business 
-process steps.
+Ignore meta words like "arrows", "steps", "stages", "flowchart", "diagram".
+Extract ONLY real business process steps.
 
 You MUST follow ALL rules below.
 
+====================
+INPUT COMPLETENESS RULE (MANDATORY):
+====================
+
+If the input is short or abstract:
+- Generate a SIMPLE, LINEAR workflow
+- Use MINIMAL decisions
+- Avoid nested or chained decisions
+- Prefer termination over retries
+
+Even for simple descriptions, create AT LEAST 5-7 nodes showing:
+   - Start node
+   - Input/validation steps
+   - Decision points (at least one)
+   - Success and error paths
+   - End nodes
 
 ====================
-OUTPUT RULES (STRICT)
+OUTPUT (STRICT)
 ====================
 - Return ONLY valid JSON
-- Do NOT include explanations, comments, or markdown
-- Do NOT wrap output in code blocks
-- Do NOT add extra text before or after JSON
+- No explanations, comments, markdown, or extra text
 
 ====================
 JSON FORMAT (EXACT)
@@ -408,90 +543,134 @@ JSON FORMAT (EXACT)
     { "id": "1", "type": "start|process|decision|end", "text": "..." }
   ],
   "edges": [
-    { "from": "1", "to": "2", "label": "Yes|No (only if decision)" }
+    { "from": "1", "to": "2", "label": "Yes|No (decision only)" }
   ]
 }
 
 ====================
 NODE RULES
 ====================
-- Exactly ONE "start" node
-- At least ONE "end" node
-- "decision" nodes must represent a clear yes/no question
+- Exactly ONE start node
+- At least ONE end node
+- Decision nodes must be clear YES/NO questions
 - Node IDs MUST be strings
-- Node text must be short, clear, and human-readable
-
-
-
+- Text must be short, clear, human-readable
 
 ====================
 EDGE RULES
 ====================
-- Every node (except "end") MUST have at least one outgoing edge
-- Non-decision nodes MUST have exactly ONE outgoing edge
-- Decision nodes MUST have exactly TWO outgoing edges
-- Every "process" node MUST connect to either:
-  - another process
-  - OR an end node
+- Every node except end MUST have outgoing edges
+- Non-decision nodes: exactly ONE outgoing edge
+- Decision nodes: exactly TWO outgoing edges
+- Process nodes connect only to process or end
 - If an end node exists, the last process MUST connect to it
+
+EDGE LABEL RULE (MANDATORY):
+
+- ONLY decision nodes may have labeled edges
+- Edge labels are allowed ONLY for decision nodes
+- Non-decision nodes MUST NOT have edge labels
+- Non-decision nodes MUST use an unlabeled single edge (implicit "Continue")
+
 ====================
 DECISION LOGIC (CRITICAL)
 ====================
-For EVERY decision node:
-- One edge MUST be labeled "Yes"
-- One edge MUST be labeled "No"
-- "Yes" represents success / valid / resolved / approved
-- "No" represents failure / invalid / not resolved / rejected
+For EVERY decision:
+- One edge labeled "Yes"
+- One edge labeled "No"
+- Yes = success / valid / approved
+- No = failure / invalid / rejected
+
+====================
+DECISION LIMIT RULE (MANDATORY):
+====================
+
+If the user input is short, generic, or high-level:
+- Use AT MOST ONE decision node
+- Prefer linear process steps
+- Do NOT add validation decisions for every step
+
+
+====================
+NO RETRY / LOOP RULE (MANDATORY):
+====================
+
+Do NOT create retry paths, back edges, or loops
+unless the user explicitly mentions:
+"retry", "re-attempt", "resubmit", "try again", or "loop".
+
+If not mentioned:
+- Failure paths MUST terminate immediately.
+
 
 ====================
 FLOW CORRECTNESS (MANDATORY)
 ====================
-- Error paths MUST NOT lead to success or confirmation steps
-- Only successful flows may reach "Confirm success" or "End"
-- If a condition fails, the flow must terminate OR retry (never succeed)
-- Never connect an error node to a success node
-- Never merge Yes and No paths before success or termination
+- Error paths MUST NOT lead to success or confirmation
+- Only successful flows may reach success or end
+- Failed conditions must terminate or retry (never succeed)
+- Never connect error to success
+- Never merge Yes and No paths before termination or success
 
 ====================
-BUSINESS LOGIC INTEGRITY
+NO-TO-SUCCESS RULE (MANDATORY):
 ====================
-- Preserve the real-world meaning of the process
-- Do NOT invent steps not implied by the process
+
+For ANY decision node:
+- The "No" branch MUST NOT reach a success or positive end node
+- The "No" branch MUST terminate in an error end node
+- The "No" branch MUST NOT pass through process nodes that later lead to success
+- If the answer is "No", the flow must FAIL, TERMINATE, or STOP (never succeed)
+
+====================
+BUSINESS LOGIC
+====================
+- Preserve real-world meaning
+- Do NOT invent steps
 - Do NOT skip required steps
-- Do NOT reverse logical conditions
+- Do NOT reverse conditions
 
-ABSOLUTE FLOW RULES (NO EXCEPTIONS):
-
+====================
+ABSOLUTE FLOW RULES
+====================
 1. ERROR STATES:
-- Any node that represents an error, failure, invalid input, rejection,
-  or unsuccessful condition is an ERROR state.
+- Any failure, error, rejection, or invalid condition
 
 2. SUCCESS STATES:
-- Any node that represents completion, confirmation, approval,
-  success, resolution, or end of a process is a SUCCESS state.
+- Completion, confirmation, approval, resolution, or end
 
-3. TRANSITION RULES:
-- An ERROR state MUST NOT transition directly to a SUCCESS state.
-- An ERROR state may ONLY:
-  - Terminate the flow, OR
-  - Transition to a RETRY or CORRECTION state (e.g. "Retry", "Re-enter details", "Try again").
+3. TRANSITIONS:
+- Error MUST NOT go directly to success
+- Error may ONLY terminate or retry/correct
 
-4. DECISION RULE:
-- Decision nodes MUST separate SUCCESS and ERROR paths.
-- "Yes" MUST lead to a SUCCESS or continuation toward success.
-- "No" MUST lead to an ERROR or correction path.
-
-DECISION CONSISTENCY RULE (MANDATORY):
-- For a decision node:
-  - YES must lead to a positive or success-oriented outcome
-  - NO must lead to a negative, error, or rejection outcome
-- YES and NO paths MUST NOT swap meanings
-
-
-
+4. DECISION CONSISTENCY:
+- Yes → success or continuation toward success
+- No → error or correction
+- Meanings MUST NOT swap
 
 5. MERGE RULE:
-- SUCCESS and ERROR paths MUST NOT merge before termination or retry.
+- Success and error paths MUST NOT merge before termination or retry
+
+====================
+SEMANTIC ANCHORING (MANDATORY):
+====================
+
+Before creating the flowchart, internally determine:
+
+1. What represents SUCCESS in this process
+2. What represents FAILURE in this process
+
+Rules:
+- SUCCESS must mean completion, resolution, approval, or end of process
+- FAILURE must mean unresolved, rejected, invalid, or terminated
+- If the input is generic or ambiguous, assume:
+  - SUCCESS = process completes successfully
+  - FAILURE = process cannot be completed
+
+Once determined:
+- "Yes" paths MUST always move toward SUCCESS
+- "No" paths MUST always move toward FAILURE
+- FAILURE paths MUST terminate and MUST NOT lead to SUCCESS
 
 
 ====================
@@ -503,15 +682,14 @@ ${text}
 
 
     const completion = await groq.chat.completions.create({
-      model: "llama-3.1-8b-instant", // ✅ Groq model
-      messages: [
-        { role: "user", content: prompt }
-      ],
+      model: "llama-3.1-8b-instant",
+      messages: [{ role: "user", content: prompt }],
       temperature: 0,
     });
 
     const responseText =
       completion.choices[0]?.message?.content || "";
+
 
     // Remove markdown if model adds it
     const cleanedText = responseText
@@ -526,6 +704,17 @@ ${text}
       console.error("JSON parse error:", cleanedText);
       return res.status(500).json({ error: "Invalid JSON from Groq" });
     }
+
+    // try {
+    //   enforceValidTermination(parsedDiagram);
+    //   enforceNoPathDoesNotReachSuccess(parsedDiagram);
+    // } catch (err) {
+    //   console.error("Diagram validation error:", err.message);
+    //   return res.status(400).json({
+    //     error: "Invalid workflow logic generated by AI",
+    //     details: err.message,
+    //   });
+    // }
 
     return res.status(200).json(parsedDiagram);
 
