@@ -10,8 +10,8 @@ const PER_KEY_LIMIT = 25;
 const WINDOW_SECONDS = 60;
 
 const API_KEYS = [
-  { name: "key1", value: process.env.GEMINI_API_KEY_1 },
-  { name: "key2", value: process.env.GEMINI_API_KEY_2 },
+  { name: "key1", value: process.env.GROQ_API_KEY },
+  { name: "key2", value: process.env.GROQ_API_KEY_1 },
 ].filter(k => k.value);
 
 
@@ -24,8 +24,8 @@ function normalizeFeedback(feedback) {
     feedback.match(/change (.+) to (.+)/i);
 
   if (replaceMatch) {
-    const oldWord = replaceMatch[1].trim();
-    const newWord = replaceMatch[2].trim();
+    const newWord = replaceMatch[1].trim();
+    const oldWord = replaceMatch[2].trim();
     return `Replace "${oldWord}" with "${newWord}"`;
   }
 
@@ -604,32 +604,6 @@ If not mentioned:
 
 
 ====================
-NODE TYPE ENFORCEMENT (CRITICAL)
-====================
-RULE: Only "decision" type nodes can have Yes/No edges.
-
-- If a node has TWO outgoing edges labeled "Yes" and "No":
-  → The node MUST be type "decision"
-  → The node text MUST be phrased as a question
-  
-- If a node is type "process", "start", or "end":
-  → It MUST NOT have "Yes" or "No" labeled edges
-  → It can only have unlabeled edges (or no edge if type is "end")
-
-  
-
-DETECTION RULE:
-If your process description contains phrases like:
-- "verify X" → Make it a DECISION: "Is X verified?"
-- "check X" → Make it a DECISION: "Is X valid?"
-- "validate X" → Make it a DECISION: "Is X valid?"
-- "authenticate X" → Make it a DECISION: "Is X authenticated?"
-
-These imply YES/NO outcomes, so they MUST be decision nodes.
-
-====================
-
-====================
 FLOW CORRECTNESS (MANDATORY)
 ====================
 - Error paths MUST NOT lead to success or confirmation
@@ -698,27 +672,6 @@ Once determined:
 - "No" paths MUST always move toward FAILURE
 - FAILURE paths MUST terminate and MUST NOT lead to SUCCESS
 
-OR-DECISION RULE (MANDATORY):
-
-If a sentence or clause contains words like:
-- "or"
-- "either"
-- "otherwise"
-
-AND it describes alternative outcomes or choices,
-
-You MUST:
-- Create a DECISION node
-- Convert the sentence into a YES/NO question
-
-Examples:
-- "Agent resolves or escalates"
-  → Decision: "Is ticket resolved by agent?"
-
-YES → "Resolve Ticket"
-NO → "Escalate Ticket"
-
-
 
 ====================
 PROCESS TO CONVERT
@@ -734,80 +687,19 @@ ${text}
       temperature: 0,
     });
 
-
-
-    // const responseText =
-    //   completion.choices[0]?.message?.content || "";
-
-    const result = await model.generateContent(prompt);
-    const responseText = result.response.text() || "";
+    const responseText =
+      completion.choices[0]?.message?.content || "";
 
 
     // Remove markdown if model adds it
-    let cleanedText = responseText
+    const cleanedText = responseText
       .replace(/```json/g, "")
       .replace(/```/g, "")
       .trim();
 
-    const firstBrace = cleanedText.indexOf("{");
-    if (firstBrace !== -1) {
-      cleanedText = cleanedText.slice(firstBrace);
-    }
-
-    cleanedText = cleanedText.replace(/,\s*([\]}])/g, "$1");
-
-
     let parsedDiagram;
     try {
       parsedDiagram = JSON.parse(cleanedText);
-      // 🔒 Deduplicate nodes by (type + text)
-      const nodeKeyMap = {};
-      const nodesToRemove = new Set();
-
-      parsedDiagram.nodes.forEach((node) => {
-        const key = `${node.type}::${normalizeNodeText(node.text)}`;
-
-        if (!nodeKeyMap[key]) {
-          nodeKeyMap[key] = node.id;
-        } else {
-          if (!nodeKeyMap[key]) {
-            nodeKeyMap[key] = node.id;
-          } else {
-            const keptId = nodeKeyMap[key];
-
-            // 🔧 MERGE TEXTS (avoid visual overlap confusion)
-            const keptNode = parsedDiagram.nodes.find(n => n.id === keptId);
-            if (keptNode && !keptNode.text.includes(node.text)) {
-              keptNode.text = keptNode.text + " / " + node.text;
-            }
-
-            nodesToRemove.add(node.id);
-          }
-
-          const removedId = node.id;
-
-          // Redirect all edges
-          parsedDiagram.edges.forEach((e) => {
-            if (e.from === removedId) e.from = keptId;
-            if (e.to === removedId) e.to = keptId;
-          });
-
-          nodesToRemove.add(removedId);
-        }
-      });
-
-      // Remove duplicate nodes
-      parsedDiagram.nodes = parsedDiagram.nodes.filter(
-        (n) => !nodesToRemove.has(n.id)
-      );
-      // ✅ FIX 3: Remove edges pointing to non-existent nodes
-      const nodeIds = new Set(parsedDiagram.nodes.map(n => n.id));
-
-      parsedDiagram.edges = parsedDiagram.edges.filter(
-        e => nodeIds.has(e.from) && nodeIds.has(e.to)
-      );
-
-
     } catch (err) {
       console.error("JSON parse error:", cleanedText);
       return res.status(500).json({ error: "Invalid JSON from Groq" });
@@ -828,6 +720,6 @@ ${text}
 
   } catch (err) {
     console.error(err);
-    return res.status(500).json({ error: "Gemini failed" });
+    return res.status(500).json({ error: "Groq failed" });
   }
 }
